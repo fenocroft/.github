@@ -52,6 +52,10 @@ jobs:
         if: inputs.language == 'rust'
         with:
           components: clippy
+      - uses: taiki-e/install-action@v2
+        if: inputs.language == 'rust'
+        with:
+          tool: cargo-deny@0.22.3
       - uses: actions/setup-go@v5
         if: inputs.language == 'go'
         with:
@@ -65,8 +69,8 @@ jobs:
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo metadata --locked --format-version 1 > "$RUNNER_TEMP/metadata.json"
           python3 .release-ci/scripts/release.py rmcp "$RUNNER_TEMP/metadata.json"
-          cargo install cargo-deny --locked --version 0.18.9
-          cargo deny check advisories
+          cp .release-ci/deny.toml deny.toml
+          cargo deny check advisories bans
       - name: Go tests and vet
         if: inputs.language == 'go'
         run: |
