@@ -11,12 +11,14 @@ on:
     tags: ['v*']
 permissions:
   contents: write
+  packages: write # required only when container: true
 jobs:
   release:
     uses: fenocroft/.github/.github/workflows/release-plugin.yml@main
     with:
       slug: forgejo
       language: rust # rust or go
+      container: true # optional, defaults to false
     secrets:
       CATALOG_PR_TOKEN: ${{ secrets.CATALOG_PR_TOKEN }}
 ```
@@ -32,11 +34,19 @@ jobs:
 
 Each architecture produces a static binary verified with `readelf` (no interpreter or `NEEDED` entries), a `.deb`, `.rpm`, and `.tar.zst` containing the executable at archive root. Packages install to `/usr/bin` and recommend `feno`. The release also contains `server.json` and `SHA256SUMS` for all release assets except the checksum file itself. Only after successful release creation does the catalog job open a PR; catalog validation and merge remain the catalog repository's responsibility.
 
+## Container delivery
+
+Set `container: true` and grant `packages: write` to the caller's `GITHUB_TOKEN` for the 11 network-facing plugins. `systemd` and `containers` are deliberately native-only and are rejected if this input is enabled. The default is `false`; native-only callers need no package permission. GHCR must allow the caller repository's Actions token to create or write the package (including when a package already exists).
+
+On each native runner the workflow copies the **same verified executable** into the shared scratch `Containerfile`, together with that runner's system CA bundle. The image has an OCI source label, numeric nonroot user `65532:65532`, and the executable as its entrypoint. It exports an OCI archive, loads that archive into the local container engine, runs `--tools-json` without network access and with a read-only root filesystem, and compares its JSON with the native result. No plugin compilation is repeated. The container has no shell or other OS utilities.
+
+After the GitHub Release, the workflow pushes the two tested OCI archives to GHCR and publishes a multi-platform index tagged `ghcr.io/fenocroft/feno-mcp-<slug>:v<version>`. It validates the resulting index contains linux/amd64 and linux/arm64 and supplies its immutable digest to the catalog PR as `distribution.oci_image = "ghcr.io/fenocroft/feno-mcp-<slug>@sha256:..."`, retaining `kind = "native_binary"` and both native archive pins. Intermediate per-architecture `build-<run>-<attempt>-<arch>` tags are also published. Catalog and CLI consumers must support this dual-delivery manifest before merging the PR.
+
 ## Dry run
 
-Set `dry_run: true` in the caller's `with` block and trigger it on a branch (for example with `workflow_dispatch` or a branch push). The token secret may be omitted. Tests, both builds, static checks, packaging, cross-architecture schema comparison, and release assembly run with synthetic tag `v0.1.0`; publication and catalog jobs are skipped. Download the `assembled-release` and `measured-tools` workflow artifacts to inspect the output. The repository name must still match the slug. Dry runs do not verify GitHub release permissions or catalog changes.
+Set `dry_run: true` in the caller's `with` block and trigger it on a branch (for example with `workflow_dispatch` or a branch push). The token secret may be omitted. Tests, both builds, static checks, packaging, cross-architecture schema comparison, and release assembly run with synthetic tag `v0.1.0`; publication and catalog jobs are skipped. Download the `assembled-release` and `measured-tools` workflow artifacts to inspect the output. With `container: true`, independently downloadable `oci-x86_64-unknown-linux-musl` and `oci-aarch64-unknown-linux-musl` artifacts contain the tested OCI archives; no GHCR login or push occurs. For example, load an archive on a matching host with `skopeo copy oci-archive:<archive>.tar docker-daemon:feno-plugin:test` and run `docker run --rm feno-plugin:test --tools-json`. The repository name must still match the slug. Dry runs do not verify GitHub release or GHCR permissions, registry publication, or catalog changes.
 
-The workflow checks out its helpers from `fenocroft/.github@main`, matching the documented caller ref. Protect `main`; changes to the helpers affect subsequent runs. A failure after publication can be recovered by re-running the failed catalog job (which uses the retained workflow artifact); a failed publish job must be investigated before retrying because an existing GitHub Release is not overwritten. Never move an already published tag or replace its release assets behind catalog hashes.
+The workflow checks out its helpers from `fenocroft/.github@main`, matching the documented caller ref. Protect `main`; changes to the helpers affect subsequent runs. A failure after publication can be recovered by re-running the failed container-publication or catalog job using retained workflow artifacts; a failed GitHub publish job must be investigated before retrying because an existing GitHub Release is not overwritten. Never move an already published tag or replace its release assets or OCI index behind catalog hashes.
 
 ## Local helper tests
 

@@ -12,6 +12,9 @@ on:
       dry_run:
         type: boolean
         default: false
+      container:
+        type: boolean
+        default: false
     secrets:
       CATALOG_PR_TOKEN:
         required: false
@@ -38,6 +41,7 @@ jobs:
           CATALOG_TOKEN: ${{ secrets.CATALOG_PR_TOKEN }}
           REF_TYPE: ${{ github.ref_type }}
           REPOSITORY: ${{ github.repository }}
+          CONTAINER: ${{ inputs.container }}
         run: |
           set -euo pipefail
           if [ "$DRY_RUN" != true ]; then
@@ -47,6 +51,9 @@ jobs:
           python3 .release-ci/scripts/release.py identity "$SLUG" "$TAG"
           test "$REPOSITORY" = "fenocroft/feno-mcp-$SLUG"
           case "$LANGUAGE" in rust|go) ;; *) exit 1 ;; esac
+          if [ "$CONTAINER" = true ]; then
+            case "$SLUG" in systemd|containers) echo "Host operations plugins are native-only" >&2; exit 1 ;; esac
+          fi
           python3 .release-ci/scripts/release.py server-json server.json "$RUNNER_TEMP/server.json" "$SLUG" "$TAG"
       - uses: dtolnay/rust-toolchain@stable
         if: inputs.language == 'rust'
@@ -156,6 +163,35 @@ jobs:
           EOF
           nfpm package --config "$RUNNER_TEMP/nfpm.yaml" --packager deb --target "dist/${binary}_${version}_${ARCH}.deb"
           nfpm package --config "$RUNNER_TEMP/nfpm.yaml" --packager rpm --target "dist/${binary}-${version}-1.${RPMARCH}.rpm"
+      - name: Build and test OCI image
+        if: inputs.container
+        env:
+          SLUG: ${{ inputs.slug }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y skopeo ca-certificates
+          mkdir -p "$RUNNER_TEMP/image-context" "$RUNNER_TEMP/oci"
+          cp ".release-ci/Containerfile" "$RUNNER_TEMP/image-context/Containerfile"
+          cp "stage/feno-mcp-$SLUG" "$RUNNER_TEMP/image-context/plugin"
+          cp /etc/ssl/certs/ca-certificates.crt "$RUNNER_TEMP/image-context/ca-certificates.crt"
+          docker buildx create --driver docker-container --use
+          docker buildx build --platform "linux/$ARCH" --provenance=false \
+            --file "$RUNNER_TEMP/image-context/Containerfile" \
+            --build-arg "SOURCE=https://github.com/fenocroft/feno-mcp-$SLUG" \
+            --output "type=oci,dest=$RUNNER_TEMP/oci/$TARGET.tar" "$RUNNER_TEMP/image-context"
+          skopeo copy "oci-archive:$RUNNER_TEMP/oci/$TARGET.tar" docker-daemon:feno-plugin-test:local
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            feno-plugin-test:local --tools-json > "$RUNNER_TEMP/container-tools.json"
+          python3 .release-ci/scripts/release.py compare-tools \
+            "dist/tools-$TARGET.json" "$RUNNER_TEMP/container-tools.json"
+      - uses: actions/upload-artifact@v4
+        if: inputs.container
+        with:
+          name: oci-${{ matrix.target }}
+          path: ${{ runner.temp }}/oci/${{ matrix.target }}.tar
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
@@ -217,9 +253,56 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" dist/*
 
-  catalog:
-    if: ${{ !inputs.dry_run }}
+  publish-container:
+    if: ${{ inputs.container && !inputs.dry_run }}
     needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: fenocroft/.github
+          ref: main
+          path: release-ci
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: oci-*
+          path: oci
+          merge-multiple: true
+      - name: Publish verified OCI index
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SLUG: ${{ inputs.slug }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y skopeo
+          image="ghcr.io/fenocroft/feno-mcp-$SLUG"
+          suffix="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/registry-auth.json"
+          printf '%s' "$GH_TOKEN" | skopeo login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          skopeo copy "oci-archive:oci/x86_64-unknown-linux-musl.tar" "docker://$image:build-$suffix-amd64"
+          skopeo --override-arch arm64 copy "oci-archive:oci/aarch64-unknown-linux-musl.tar" "docker://$image:build-$suffix-arm64"
+          docker buildx imagetools create --tag "$image:$TAG" "$image:build-$suffix-amd64" "$image:build-$suffix-arm64"
+          skopeo inspect --raw "docker://$image:$TAG" > "$RUNNER_TEMP/index.json"
+          digest=$(skopeo manifest-digest "$RUNNER_TEMP/index.json")
+          python3 release-ci/scripts/release.py image-reference "$SLUG" "$digest"
+          python3 release-ci/scripts/release.py verify-index "$RUNNER_TEMP/index.json"
+          printf '%s\n' "$digest" > "$RUNNER_TEMP/oci-digest.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oci-digest
+          path: ${{ runner.temp }}/oci-digest.txt
+          if-no-files-found: error
+
+  catalog:
+    if: ${{ always() && !inputs.dry_run && needs.publish.result == 'success' && (!inputs.container || needs.publish-container.result == 'success') }}
+    needs: [publish, publish-container]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -242,6 +325,11 @@ jobs:
         with:
           name: measured-tools
           path: input
+      - uses: actions/download-artifact@v4
+        if: inputs.container
+        with:
+          name: oci-digest
+          path: input
       - run: |
           python3 -m venv "$RUNNER_TEMP/catalog-venv"
           "$RUNNER_TEMP/catalog-venv/bin/pip" install tomlkit==0.13.2
@@ -249,12 +337,17 @@ jobs:
         env:
           SLUG: ${{ inputs.slug }}
           TAG: ${{ github.ref_name }}
+          CONTAINER: ${{ inputs.container }}
         run: |
           set -euo pipefail
           tools=$(find input -name tools.json -type f -print)
           archives=$(find input -name "feno-mcp-$SLUG-$TAG-x86_64-unknown-linux-musl.tar.zst" -type f -printf '%h\n')
           test -n "$tools" && test -n "$archives"
-          "$RUNNER_TEMP/catalog-venv/bin/python" release-ci/scripts/release.py update "catalog/plugins/official/$SLUG.toml" "$SLUG" "$TAG" "$archives" "$tools"
+          args=()
+          if [ "$CONTAINER" = true ]; then
+            args+=(--oci-digest "$(cat input/oci-digest.txt)")
+          fi
+          "$RUNNER_TEMP/catalog-venv/bin/python" release-ci/scripts/release.py update "catalog/plugins/official/$SLUG.toml" "$SLUG" "$TAG" "$archives" "$tools" "${args[@]}"
       - uses: peter-evans/create-pull-request@v7
         with:
           token: ${{ secrets.CATALOG_PR_TOKEN }}

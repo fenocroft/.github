@@ -109,6 +109,52 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(json.loads(src.read_text())['version'], '0.0.1')
         with self.assertRaises(ValueError): r.server_json(src, dst, 'discord', 'v1.2.3')
 
+    def test_catalog_oci_pinned_and_native_archives_retained(self):
+        digest = 'sha256:' + 'a' * 64
+        r.update(self.manifest, 'forgejo', 'v1.2.3', self.root, self.tools, digest)
+        doc = tomlkit.parse(self.manifest.read_text())
+        self.assertEqual(doc['distribution']['kind'], 'native_binary')
+        self.assertEqual(doc['distribution']['oci_image'], f'ghcr.io/fenocroft/feno-mcp-forgejo@{digest}')
+        self.assertEqual(set(doc['distribution']['archives']), set(r.TARGETS))
+
+    def test_bad_oci_digests_do_not_write(self):
+        for digest in ['latest', 'sha256:' + 'A' * 64, 'sha256:abc', 'sha256:' + 'b' * 64 + '\n']:
+            with self.subTest(digest=digest):
+                with self.assertRaises(ValueError):
+                    r.update(self.manifest, 'forgejo', 'v1.2.3', self.root, self.tools, digest)
+                self.assertEqual(self.manifest.read_text(), MANIFEST)
+                self.assertFalse((self.root / 'schemas/tools/forgejo.json').exists())
+
+    def test_missing_digest_cannot_reuse_an_older_image(self):
+        value = 'ghcr.io/fenocroft/feno-mcp-forgejo@sha256:' + 'a' * 64
+        self.manifest.write_text(MANIFEST.replace('pending_first_release = true', f'pending_first_release = true\noci_image = \"{value}\"'))
+        with self.assertRaisesRegex(ValueError, 'fresh OCI digest'):
+            self.update()
+        self.assertEqual(tomlkit.parse(self.manifest.read_text())['distribution']['oci_image'], value)
+
+    def test_verify_index(self):
+        index = self.root / 'index.json'
+        doc = {'mediaType': 'application/vnd.oci.image.index.v1+json', 'manifests': [
+            {'platform': {'os': 'linux', 'architecture': 'amd64'}},
+            {'platform': {'os': 'linux', 'architecture': 'arm64'}}]}
+        index.write_text(json.dumps(doc))
+        r.verify_index(index)
+        doc['manifests'].pop()
+        index.write_text(json.dumps(doc))
+        with self.assertRaises(ValueError): r.verify_index(index)
+        doc['mediaType'] = 'application/vnd.oci.image.manifest.v1+json'
+        index.write_text(json.dumps(doc))
+        with self.assertRaises(ValueError): r.verify_index(index)
+
+    def test_compare_tools_json(self):
+        container = self.root / 'container.json'
+        container.write_text(self.tools.read_text())
+        r.compare_tools(self.tools, container)
+        container.write_text('[]')
+        with self.assertRaises(ValueError): r.compare_tools(self.tools, container)
+        container.write_text('log\\n[]')
+        with self.assertRaises(ValueError): r.compare_tools(self.tools, container)
+
     def test_invalid_inputs(self):
         for slug, tag in [('../bad', 'v1.0.0'), ('ok', 'v1.0.0;evil'), ('ok', '1.0.0')]:
             with self.assertRaises(ValueError): r.identity(slug, tag)
