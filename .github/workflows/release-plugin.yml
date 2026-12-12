@@ -25,6 +25,8 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
+    outputs:
+      catalog_enabled: ${{ steps.invocation.outputs.catalog_enabled }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -33,6 +35,7 @@ jobs:
           ref: main
           path: .release-ci
       - name: Validate invocation
+        id: invocation
         env:
           SLUG: ${{ inputs.slug }}
           LANGUAGE: ${{ inputs.language }}
@@ -46,7 +49,11 @@ jobs:
           set -euo pipefail
           if [ "$DRY_RUN" != true ]; then
             test "$REF_TYPE" = tag
-            test -n "$CATALOG_TOKEN"
+            if [ -n "$CATALOG_TOKEN" ]; then
+              echo 'catalog_enabled=true' >> "$GITHUB_OUTPUT"
+            else
+              echo "::warning::CATALOG_PR_TOKEN is unset; update the catalog manually from release assets and workflow artifacts."
+            fi
           fi
           python3 .release-ci/scripts/release.py identity "$SLUG" "$TAG"
           test "$REPOSITORY" = "fenocroft/feno-mcp-$SLUG"
@@ -213,6 +220,12 @@ jobs:
           pattern: release-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        if: inputs.container
+        with:
+          pattern: oci-*
+          path: oci
+          merge-multiple: true
       - name: Verify schemas and assemble release
         env:
           TAG: ${{ inputs.dry_run && 'v0.1.0' || github.ref_name }}
@@ -222,6 +235,11 @@ jobs:
           python3 -c 'import json; from pathlib import Path; a,b=sorted(Path("dist").glob("tools-*.json")); assert json.loads(a.read_text()) == json.loads(b.read_text()), "architecture schema mismatch"'
           cp dist/tools-x86_64-unknown-linux-musl.json "$RUNNER_TEMP/tools.json"
           rm dist/tools-*.json
+          if [ -d oci ]; then
+            for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+              cp "oci/$target.tar" "dist/feno-mcp-$SLUG-$TAG-${target%%-*}.oci.tar"
+            done
+          fi
           python3 .release-ci/scripts/release.py server-json server.json dist/server.json "$SLUG" "$TAG"
           (cd dist && sha256sum -- * > SHA256SUMS)
       - uses: actions/upload-artifact@v4
@@ -301,8 +319,8 @@ jobs:
           if-no-files-found: error
 
   catalog:
-    if: ${{ always() && !inputs.dry_run && needs.publish.result == 'success' && (!inputs.container || needs.publish-container.result == 'success') }}
-    needs: [publish, publish-container]
+    if: ${{ always() && !inputs.dry_run && needs.test.outputs.catalog_enabled == 'true' && needs.publish.result == 'success' && (!inputs.container || needs.publish-container.result == 'success') }}
+    needs: [test, publish, publish-container]
     runs-on: ubuntu-24.04
     permissions:
       contents: read

@@ -1,6 +1,6 @@
 # Shared plugin release workflow
 
-First-party plugin repositories call `.github/workflows/release-plugin.yml` on stable `vMAJOR.MINOR.PATCH` tags. The tag must already exist in the caller repository, whose name must be `fenocroft/feno-mcp-<slug>`. The slug follows the WP15 ID pattern (2–32 lowercase letters, digits, `_` or `-`). For a real release configure a repository or organization secret `CATALOG_PR_TOKEN`: a GitHub App installation token or PAT with **contents write** and **pull requests write** on `fenocroft/feno-plugins`. The plugin repository's `GITHUB_TOKEN` needs **contents write**. Catalog repository settings must allow the token to create PRs.
+First-party plugin repositories call `.github/workflows/release-plugin.yml` on stable `vMAJOR.MINOR.PATCH` tags. The tag must already exist in the caller repository, whose name must be `fenocroft/feno-mcp-<slug>`. The slug follows the WP15 ID pattern (2–32 lowercase letters, digits, `_` or `-`). For automatic catalog PRs configure a repository or organization secret `CATALOG_PR_TOKEN`: a GitHub App installation token or PAT with **contents write** and **pull requests write** on `fenocroft/feno-plugins`. The plugin repository's `GITHUB_TOKEN` needs **contents write**. Catalog repository settings must allow the token to create PRs.
 
 Example caller `.github/workflows/release.yml`:
 
@@ -32,9 +32,13 @@ jobs:
 - Visible token caps are 600 for discord, slack, telegram, whatsapp, matrix and ntfy (also at most three visible tools); 1,100 for github, forgejo and gitlab; 800 for linear; 750 for sentry; 700 for systemd; 650 for containers; and 1,500 for other slugs.
 - The catalog must already contain `plugins/official/<slug>.toml` with matching official identity and native binary distribution. Missing archive tables are created. The workflow preserves other TOML fields and comments, sets `pending_first_release = false`, and replaces both archive URLs and SHA-256 hashes with hashes computed directly from the published artifacts. Released entries must also have accurate `plugin.license` and `capabilities.mcp_protocol` fields: add these to pending manifests before release, since they cannot be inferred safely by the workflow and catalog CI requires them.
 
-Each architecture produces a static binary verified with `readelf` (no interpreter or `NEEDED` entries), a `.deb`, `.rpm`, and `.tar.zst` containing the executable at archive root. Packages install to `/usr/bin` and recommend `feno`. The release also contains `server.json` and `SHA256SUMS` for all release assets except the checksum file itself. Only after successful release creation does the catalog job open a PR; catalog validation and merge remain the catalog repository's responsibility.
+Each architecture produces a static binary verified with `readelf` (no interpreter or `NEEDED` entries), a `.deb`, `.rpm`, and `.tar.zst` containing the executable at archive root. Packages install to `/usr/bin` and recommend `feno`. The release also contains `server.json` and `SHA256SUMS` for all release assets except the checksum file itself. With the token configured, successful release creation opens a catalog PR; catalog validation and merge remain the catalog repository's responsibility.
+
+Without `CATALOG_PR_TOKEN`, publication still runs. Use `scripts/release.py update` with the published native archives, `measured-tools` workflow artifact and (for container releases) `--oci-digest` from `oci-digest` to update the catalog manually.
 
 ## Container delivery
+
+The release includes checksummed `*.oci.tar` archives for direct loading with `podman load -i` in addition to GHCR.
 
 Set `container: true` and grant `packages: write` to the caller's `GITHUB_TOKEN` for the 11 network-facing plugins. `systemd` and `containers` are deliberately native-only and are rejected if this input is enabled. The default is `false`; native-only callers need no package permission. GHCR must allow the caller repository's Actions token to create or write the package (including when a package already exists).
 
