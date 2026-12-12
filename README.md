@@ -11,7 +11,7 @@ on:
     tags: ['v*']
 permissions:
   contents: write
-  packages: write # required only when container: true
+  packages: write # caller permission ceiling; only the image publication job uses this
 jobs:
   release:
     uses: fenocroft/.github/.github/workflows/release-plugin.yml@main
@@ -40,7 +40,7 @@ Without `CATALOG_PR_TOKEN`, publication still runs. Use `scripts/release.py upda
 
 The release includes checksummed `*.oci.tar` archives for direct loading with `podman load -i` in addition to GHCR.
 
-Set `container: true` and grant `packages: write` to the caller's `GITHUB_TOKEN` for the 11 network-facing plugins. `systemd` and `containers` are deliberately native-only and are rejected if this input is enabled. The default is `false`; native-only callers need no package permission. GHCR must allow the caller repository's Actions token to create or write the package (including when a package already exists).
+Set `container: true` for the 11 network-facing plugins. `systemd` and `containers` are native-only and are rejected if this input is enabled. The default is `false`. GitHub validates the caller's permission ceiling even for skipped jobs, so all callers declare `packages: write`. Only the container publication job requests that permission; native-only runs skip it. GHCR must allow the caller repository's Actions token to create or write the package.
 
 On each native runner the workflow copies the **same verified executable** into the shared scratch `Containerfile`, together with that runner's system CA bundle. The image has an OCI source label, numeric nonroot user `65532:65532`, and the executable as its entrypoint. It exports an OCI archive, loads that archive into the local container engine, runs `--tools-json` without network access and with a read-only root filesystem, and compares its JSON with the native result. No plugin compilation is repeated. The container has no shell or other OS utilities.
 
