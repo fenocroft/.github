@@ -1,0 +1,261 @@
+name: Release plugin
+
+on:
+  workflow_call:
+    inputs:
+      slug:
+        required: true
+        type: string
+      language:
+        required: true
+        type: string
+      dry_run:
+        type: boolean
+        default: false
+    secrets:
+      CATALOG_PR_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: fenocroft/.github
+          ref: main
+          path: .release-ci
+      - name: Validate invocation
+        env:
+          SLUG: ${{ inputs.slug }}
+          LANGUAGE: ${{ inputs.language }}
+          TAG: ${{ inputs.dry_run && 'v0.1.0' || github.ref_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          CATALOG_TOKEN: ${{ secrets.CATALOG_PR_TOKEN }}
+          REF_TYPE: ${{ github.ref_type }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$DRY_RUN" != true ]; then
+            test "$REF_TYPE" = tag
+            test -n "$CATALOG_TOKEN"
+          fi
+          python3 .release-ci/scripts/release.py identity "$SLUG" "$TAG"
+          test "$REPOSITORY" = "fenocroft/feno-mcp-$SLUG"
+          case "$LANGUAGE" in rust|go) ;; *) exit 1 ;; esac
+          python3 .release-ci/scripts/release.py server-json server.json "$RUNNER_TEMP/server.json" "$SLUG" "$TAG"
+      - uses: dtolnay/rust-toolchain@stable
+        if: inputs.language == 'rust'
+        with:
+          components: clippy
+      - uses: actions/setup-go@v5
+        if: inputs.language == 'go'
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Rust tests and security
+        if: inputs.language == 'rust'
+        run: |
+          set -euo pipefail
+          cargo test --locked --workspace
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo metadata --locked --format-version 1 > "$RUNNER_TEMP/metadata.json"
+          python3 .release-ci/scripts/release.py rmcp "$RUNNER_TEMP/metadata.json"
+          cargo install cargo-deny --locked --version 0.18.9
+          cargo deny check advisories
+      - name: Go tests and vet
+        if: inputs.language == 'go'
+        run: |
+          go test ./...
+          go vet ./...
+
+  build:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            arch: amd64
+            rpmarch: x86_64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            arch: arm64
+            rpmarch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: fenocroft/.github
+          ref: main
+          path: .release-ci
+      - uses: dtolnay/rust-toolchain@stable
+        if: inputs.language == 'rust'
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-go@v5
+        if: inputs.language == 'rust'
+        with:
+          go-version: '1.25'
+          cache: false
+      - uses: actions/setup-go@v5
+        if: inputs.language == 'go'
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools zstd binutils
+          GOTOOLCHAIN=go1.25.0+auto go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.43.4
+      - name: Build and package
+        env:
+          SLUG: ${{ inputs.slug }}
+          LANGUAGE: ${{ inputs.language }}
+          TAG: ${{ inputs.dry_run && 'v0.1.0' || github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+          RPMARCH: ${{ matrix.rpmarch }}
+        run: |
+          set -euo pipefail
+          version=$(python3 .release-ci/scripts/release.py identity "$SLUG" "$TAG")
+          binary="feno-mcp-$SLUG"
+          mkdir -p dist stage
+          if [ "$LANGUAGE" = rust ]; then
+            cargo build --locked --release --target "$TARGET" --bin "$binary"
+            cp "target/$TARGET/release/$binary" "stage/$binary"
+          else
+            CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -trimpath -o "stage/$binary" .
+          fi
+          python3 .release-ci/scripts/release.py static "stage/$binary"
+          "stage/$binary" --tools-json > "dist/tools-$TARGET.json"
+          python3 .release-ci/scripts/release.py measure "dist/tools-$TARGET.json" "$SLUG"
+          tar -C stage -cf - "$binary" | zstd -q -o "dist/$binary-$TAG-$TARGET.tar.zst"
+          cat > "$RUNNER_TEMP/nfpm.yaml" <<EOF
+          name: $binary
+          arch: $ARCH
+          platform: linux
+          version: $version
+          maintainer: Fenocroft
+          description: Fenocroft MCP plugin $SLUG
+          contents:
+            - src: stage/$binary
+              dst: /usr/bin/$binary
+          recommends:
+            - feno
+          EOF
+          nfpm package --config "$RUNNER_TEMP/nfpm.yaml" --packager deb --target "dist/${binary}_${version}_${ARCH}.deb"
+          nfpm package --config "$RUNNER_TEMP/nfpm.yaml" --packager rpm --target "dist/${binary}-${version}-1.${RPMARCH}.rpm"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  verify:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: fenocroft/.github
+          ref: main
+          path: .release-ci
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Verify schemas and assemble release
+        env:
+          TAG: ${{ inputs.dry_run && 'v0.1.0' || github.ref_name }}
+          SLUG: ${{ inputs.slug }}
+        run: |
+          set -euo pipefail
+          python3 -c 'import json; from pathlib import Path; a,b=sorted(Path("dist").glob("tools-*.json")); assert json.loads(a.read_text()) == json.loads(b.read_text()), "architecture schema mismatch"'
+          cp dist/tools-x86_64-unknown-linux-musl.json "$RUNNER_TEMP/tools.json"
+          rm dist/tools-*.json
+          python3 .release-ci/scripts/release.py server-json server.json dist/server.json "$SLUG" "$TAG"
+          (cd dist && sha256sum -- * > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assembled-release
+          path: |
+            dist/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: measured-tools
+          path: ${{ runner.temp }}/tools.json
+          if-no-files-found: error
+
+  publish:
+    if: ${{ !inputs.dry_run }}
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: assembled-release
+          path: dist
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" dist/*
+
+  catalog:
+    if: ${{ !inputs.dry_run }}
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: fenocroft/.github
+          ref: main
+          path: release-ci
+      - uses: actions/checkout@v4
+        with:
+          repository: fenocroft/feno-plugins
+          token: ${{ secrets.CATALOG_PR_TOKEN }}
+          path: catalog
+      - uses: actions/download-artifact@v4
+        with:
+          name: assembled-release
+          path: input
+      - uses: actions/download-artifact@v4
+        with:
+          name: measured-tools
+          path: input
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/catalog-venv"
+          "$RUNNER_TEMP/catalog-venv/bin/pip" install tomlkit==0.13.2
+      - name: Update catalog manifest
+        env:
+          SLUG: ${{ inputs.slug }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tools=$(find input -name tools.json -type f -print)
+          archives=$(find input -name "feno-mcp-$SLUG-$TAG-x86_64-unknown-linux-musl.tar.zst" -type f -printf '%h\n')
+          test -n "$tools" && test -n "$archives"
+          "$RUNNER_TEMP/catalog-venv/bin/python" release-ci/scripts/release.py update "catalog/plugins/official/$SLUG.toml" "$SLUG" "$TAG" "$archives" "$tools"
+      - uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.CATALOG_PR_TOKEN }}
+          path: catalog
+          branch: release/${{ inputs.slug }}-${{ github.ref_name }}
+          commit-message: 'catalog: release ${{ inputs.slug }} ${{ github.ref_name }}'
+          title: 'catalog: release ${{ inputs.slug }} ${{ github.ref_name }}'
+          body: 'Updates the catalog from the published plugin release artifacts.'
