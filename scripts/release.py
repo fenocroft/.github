@@ -9,12 +9,14 @@ import subprocess
 from pathlib import Path
 
 TARGETS = ('x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl')
-SLUG = re.compile(r'^[a-z0-9][a-z0-9_-]{1,31}$')
+SLUG = re.compile(r'^(?!feno-mcp-)[a-z0-9][a-z0-9_-]{1,31}$')
 VERSION = re.compile(r'^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$')
 CHAT = {'discord', 'slack', 'telegram', 'whatsapp', 'matrix', 'ntfy'}
 BUDGETS = {**dict.fromkeys(CHAT, 600),
            **dict.fromkeys(('github', 'forgejo', 'gitlab'), 1100),
-           'linear': 800, 'sentry': 750, 'systemd': 700, 'containers': 650}
+           'linear': 800, 'sentry': 750, 'systemd': 700, 'containers': 650,
+           'homeassistant': 900, 'grafana': 920, 'proxmox': 920,
+           'storage': 820, 'tailscale': 780}
 
 
 def identity(slug, tag):
@@ -42,7 +44,8 @@ def measure(path, slug):
 def server_json(source, destination, slug, tag):
     version = identity(slug, tag)
     server = json.loads(Path(source).read_text())
-    if not isinstance(server, dict) or server.get('name') != f'dev.fenocroft/{slug}':
+    if not isinstance(server, dict) or server.get('name') not in {
+            f'dev.fenocroft/{slug}', f'dev.fenocroft/feno-mcp-{slug}'}:
         raise ValueError('server.json namespace does not match slug')
     server['version'] = version
     Path(destination).write_text(json.dumps(server, ensure_ascii=False, indent=2) + '\n')
