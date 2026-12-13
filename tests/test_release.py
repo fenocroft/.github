@@ -122,6 +122,16 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 r.server_json(src, dst, 'grafana', 'v1.2.3')
 
+    def test_server_namespace_prefix_cannot_collide_with_slug(self):
+        src = self.root / 'server.json'
+        dst = self.root / 'out.json'
+        src.write_text(json.dumps({'name': 'dev.fenocroft/feno-mcp-grafana'}))
+        r.server_json(src, dst, 'grafana', 'v1.2.3')
+        with self.assertRaises(ValueError):
+            r.server_json(src, dst, 'feno-mcp-grafana', 'v1.2.3')
+        with self.assertRaises(ValueError):
+            r.identity('feno-mcp-grafana', 'v1.2.3')
+
     def test_catalog_oci_pinned_and_native_archives_retained(self):
         digest = 'sha256:' + 'a' * 64
         r.update(self.manifest, 'forgejo', 'v1.2.3', self.root, self.tools, digest)
@@ -169,7 +179,8 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError): r.compare_tools(self.tools, container)
 
     def test_invalid_inputs(self):
-        for slug, tag in [('../bad', 'v1.0.0'), ('ok', 'v1.0.0;evil'), ('ok', '1.0.0')]:
+        for slug, tag in [('../bad', 'v1.0.0'), ('feno-mcp-grafana', 'v1.0.0'),
+                          ('ok', 'v1.0.0;evil'), ('ok', '1.0.0')]:
             with self.assertRaises(ValueError): r.identity(slug, tag)
         for data in [{}, [{'name': 'x'}], [{'name': 'x', 'inputSchema': {}, 'description': 'x' * 7000}]]:
             self.tools.write_text(json.dumps(data))

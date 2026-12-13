@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 
 TARGETS = ('x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl')
-SLUG = re.compile(r'^[a-z0-9][a-z0-9_-]{1,31}$')
+SLUG = re.compile(r'^(?!feno-mcp-)[a-z0-9][a-z0-9_-]{1,31}$')
 VERSION = re.compile(r'^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$')
 CHAT = {'discord', 'slack', 'telegram', 'whatsapp', 'matrix', 'ntfy'}
 BUDGETS = {**dict.fromkeys(CHAT, 600),
