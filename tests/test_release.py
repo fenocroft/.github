@@ -93,7 +93,8 @@ class ReleaseTests(unittest.TestCase):
         expected = {'discord': 600, 'slack': 600, 'telegram': 600, 'whatsapp': 600,
                     'matrix': 600, 'ntfy': 600, 'github': 1100, 'forgejo': 1100,
                     'gitlab': 1100, 'linear': 800, 'sentry': 750,
-                    'systemd': 700, 'containers': 650}
+                    'systemd': 700, 'containers': 650, 'homeassistant': 900,
+                    'grafana': 920, 'proxmox': 920, 'storage': 820, 'tailscale': 780}
         for slug, budget in expected.items():
             with self.subTest(slug=slug):
                 self.assertEqual(r.BUDGETS[slug], budget)
@@ -108,6 +109,18 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(json.loads(dst.read_text())['version'], '1.2.3')
         self.assertEqual(json.loads(src.read_text())['version'], '0.0.1')
         with self.assertRaises(ValueError): r.server_json(src, dst, 'discord', 'v1.2.3')
+
+    def test_server_json_accepts_only_matching_namespace_forms(self):
+        src = self.root / 'server.json'
+        dst = self.root / 'out.json'
+        for name in ('dev.fenocroft/grafana', 'dev.fenocroft/feno-mcp-grafana'):
+            src.write_text(json.dumps({'name': name}))
+            r.server_json(src, dst, 'grafana', 'v1.2.3')
+            self.assertEqual(json.loads(dst.read_text())['version'], '1.2.3')
+        for name in ('dev.fenocroft/feno-mcp-other', 'dev.fenocroft/other'):
+            src.write_text(json.dumps({'name': name}))
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                r.server_json(src, dst, 'grafana', 'v1.2.3')
 
     def test_catalog_oci_pinned_and_native_archives_retained(self):
         digest = 'sha256:' + 'a' * 64
